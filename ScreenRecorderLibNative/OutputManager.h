@@ -41,6 +41,8 @@ public:
 	HRESULT WriteFrameToImage(_In_ ID3D11Texture2D *pAcquiredDesktopImage, _In_ IStream *pStream);
 	inline nlohmann::fifo_map<std::wstring, int> GetFrameDelays() { return m_FrameDelays; }
 	inline UINT64 GetRenderedFrameCount() { return m_RenderedFrameCount; }
+	//RK patch (see RK-PATCHES.md): video frames dropped in the current or last recording because the encoder returned MF_E_SAMPLEALLOCATOR_EMPTY.
+	inline INT64 GetDroppedFrameCount() { return m_DroppedFrameCount; }
 	HRESULT StartMediaClock();
 	HRESULT ResumeMediaClock();
 	HRESULT PauseMediaClock();
@@ -78,6 +80,19 @@ private:
 	std::chrono::steady_clock::time_point m_PreviousSnapshotTaken;
 	CRITICAL_SECTION m_CriticalSection;
 	bool m_UseManualNV12Converter;
+
+	//RK patch (see RK-PATCHES.md): drop-on-backpressure state. Only touched under m_CriticalSection on the recording thread.
+	//Number of video frames dropped (encoder returned MF_E_SAMPLEALLOCATOR_EMPTY) in this recording.
+	INT64 m_DroppedFrameCount;
+	//True while consecutive video writes are being dropped; a successful video write ends the streak.
+	bool m_IsInDropStreak;
+	//StartPos (100 ns units) of the first dropped frame in the current streak.
+	INT64 m_DropStreakStartPos;
+	//Fault injection from RR_SRL_INJECT_ALLOCATOR_EMPTY="<startMs>:<count>", read once per recording.
+	//Video writes with StartPos at or past m_InjectStartPos return MF_E_SAMPLEALLOCATOR_EMPTY, m_InjectRemaining times.
+	INT64 m_InjectStartPos;
+	INT64 m_InjectRemaining;
+	void ResetBackpressureState();
 
 	std::shared_ptr<AUDIO_OPTIONS> GetAudioOptions() { return m_AudioOptions; }
 	std::shared_ptr<ENCODER_OPTIONS> GetEncoderOptions() { return m_EncoderOptions; }

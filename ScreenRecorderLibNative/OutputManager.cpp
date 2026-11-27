@@ -3,8 +3,32 @@
 #include <ppltasks.h> 
 #include <concrt.h>
 #include <filesystem>
+#include <mferror.h>
 using namespace std;
 using namespace concurrency;
+
+//RK patch (see RK-PATCHES.md): a streak of dropped video frames spanning more than this much video time fails the recording.
+#define RK_MAX_DROP_STREAK_MILLIS 3000
+//RK patch (see RK-PATCHES.md): fault injection, "<startMs>:<count>".
+#define RK_INJECT_ALLOCATOR_EMPTY_ENV L"RR_SRL_INJECT_ALLOCATOR_EMPTY"
+
+//Parses a non-empty string of decimal digits into a non-negative INT64. Returns false on anything else, including overflow.
+static bool RkParseNonNegativeInt64(_In_ const std::wstring &str, _Out_ INT64 *pValue)
+{
+	*pValue = 0;
+	if (str.empty() || str.size() > 18) {
+		return false;
+	}
+	INT64 value = 0;
+	for (wchar_t c : str) {
+		if (c < L'0' || c > L'9') {
+			return false;
+		}
+		value = value * 10 + (c - L'0');
+	}
+	*pValue = value;
+	return true;
+}
 
 OutputManager::OutputManager() :
 	m_Device(nullptr),
@@ -28,7 +52,12 @@ OutputManager::OutputManager() :
 	m_MediaTransform(nullptr),
 	m_DeviceManager(nullptr),
 	m_ResetToken(0),
-	m_UseManualNV12Converter(false)
+	m_UseManualNV12Converter(false),
+	m_DroppedFrameCount(0),
+	m_IsInDropStreak(false),
+	m_DropStreakStartPos(0),
+	m_InjectStartPos(0),
+	m_InjectRemaining(0)
 {
 	m_FinalizeEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
 	InitializeCriticalSection(&m_CriticalSection);
@@ -78,6 +107,35 @@ HRESULT OutputManager::Initialize(
 	return S_OK;
 }
 
+void OutputManager::ResetBackpressureState()
+{
+	m_DroppedFrameCount = 0;
+	m_IsInDropStreak = false;
+	m_DropStreakStartPos = 0;
+	m_InjectStartPos = 0;
+	m_InjectRemaining = 0;
+
+	wchar_t buffer[64]{};
+	DWORD length = GetEnvironmentVariableW(RK_INJECT_ALLOCATOR_EMPTY_ENV, buffer, ARRAYSIZE(buffer));
+	if (length == 0 || length >= ARRAYSIZE(buffer)) {
+		//Unset, empty or too long to be valid.
+		return;
+	}
+	std::wstring value(buffer, length);
+	size_t colon = value.find(L':');
+	INT64 startMs = 0;
+	INT64 count = 0;
+	if (colon == std::wstring::npos
+		|| !RkParseNonNegativeInt64(value.substr(0, colon), &startMs)
+		|| !RkParseNonNegativeInt64(value.substr(colon + 1), &count)) {
+		LOG_WARN(L"Ignoring malformed %ls value \"%ls\", expected \"<startMs>:<count>\"", RK_INJECT_ALLOCATOR_EMPTY_ENV, value.c_str());
+		return;
+	}
+	m_InjectStartPos = MillisToHundredNanos((double)startMs);
+	m_InjectRemaining = count;
+	LOG_WARN(L"Fault injection armed: %lld video writes from %lld ms will return MF_E_SAMPLEALLOCATOR_EMPTY", count, startMs);
+}
+
 HRESULT OutputManager::BeginRecording(_In_ std::wstring outputPath, _In_ SIZE videoOutputFrameSize)
 {
 	HRESULT hr = S_FALSE;
@@ -89,6 +147,7 @@ HRESULT OutputManager::BeginRecording(_In_ std::wstring outputPath, _In_ SIZE vi
 	std::filesystem::path filePath = outputPath;
 	m_OutputFolder = filePath.has_extension() ? filePath.parent_path().wstring() : filePath.wstring();
 	ResetEvent(m_FinalizeEvent);
+	ResetBackpressureState();
 
 	if (GetOutputOptions()->GetRecorderMode() == RecorderModeInternal::Video) {
 		if (m_FinalizeEvent) {
@@ -122,6 +181,7 @@ HRESULT OutputManager::BeginRecording(_In_ IStream *pStream, _In_ SIZE videoOutp
 	}
 	m_OutStream = pStream;
 	ResetEvent(m_FinalizeEvent);
+	ResetBackpressureState();
 	if (GetOutputOptions()->GetRecorderMode() == RecorderModeInternal::Video) {
 		CComPtr<IMFByteStream> mfByteStream = nullptr;
 		RETURN_ON_BAD_HR(hr = MFCreateMFByteStreamOnStream(pStream, &mfByteStream));
@@ -195,12 +255,44 @@ HRESULT OutputManager::RenderFrame(_In_ FrameWriteModel &model) {
 	MeasureExecutionTime measure(L"RenderFrame");
 	auto recorderMode = GetOutputOptions()->GetRecorderMode();
 	if (recorderMode == RecorderModeInternal::Video) {
-		hr = WriteFrameToVideo(model.StartPos, model.Duration, m_VideoStreamIndex, model.Frame);
+		//RK patch (see RK-PATCHES.md): fault injection. An injected write does not touch the sink writer.
+		if (m_InjectRemaining > 0 && model.StartPos >= m_InjectStartPos) {
+			m_InjectRemaining--;
+			hr = MF_E_SAMPLEALLOCATOR_EMPTY;
+			LOG_DEBUG(L"Injected MF_E_SAMPLEALLOCATOR_EMPTY for video frame with start pos %lld ms, %lld injections left", HundredNanosToMillis(model.StartPos), m_InjectRemaining);
+		}
+		else {
+			hr = WriteFrameToVideo(model.StartPos, model.Duration, m_VideoStreamIndex, model.Frame);
+		}
 		bool wroteAudioSample = false;
-		if (FAILED(hr)) {
+		bool droppedVideoFrame = false;
+		//RK patch (see RK-PATCHES.md): a briefly full hardware encoder (AMD AMF) returns MF_E_SAMPLEALLOCATOR_EMPTY.
+		//Drop the video frame and keep the recording going, unless the drop streak spans more than RK_MAX_DROP_STREAK_MILLIS of video time.
+		if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) {
+			bool isFirstDropOfStreak = !m_IsInDropStreak;
+			if (isFirstDropOfStreak) {
+				m_IsInDropStreak = true;
+				m_DropStreakStartPos = model.StartPos;
+			}
+			if (HundredNanosToMillis(model.StartPos - m_DropStreakStartPos) > RK_MAX_DROP_STREAK_MILLIS) {
+				_com_error err(hr);
+				LOG_ERROR(L"Writing of video frame with start pos %lld ms failed: %s", (HundredNanosToMillis(model.StartPos)), err.ErrorMessage());
+				return hr;//Stop recording if the encoder stays full for too long
+			}
+			m_DroppedFrameCount++;
+			droppedVideoFrame = true;
+			if (isFirstDropOfStreak || m_DroppedFrameCount % 60 == 0) {
+				LOG_WARN(L"Encoder is full (MF_E_SAMPLEALLOCATOR_EMPTY), dropped video frame with start pos %lld ms. Dropped %lld frames in this recording, current streak started at %lld ms", HundredNanosToMillis(model.StartPos), m_DroppedFrameCount, HundredNanosToMillis(m_DropStreakStartPos));
+			}
+			hr = S_OK;
+		}
+		else if (FAILED(hr)) {
 			_com_error err(hr);
 			LOG_ERROR(L"Writing of video frame with start pos %lld ms failed: %s", (HundredNanosToMillis(model.StartPos)), err.ErrorMessage());
 			return hr;//Stop recording if we fail
+		}
+		else {
+			m_IsInDropStreak = false;
 		}
 		bool paddedAudio = false;
 
@@ -232,7 +324,9 @@ HRESULT OutputManager::RenderFrame(_In_ FrameWriteModel &model) {
 				wroteAudioSample = true;
 			}
 		}
-		auto frameInfoStr = wroteAudioSample ? (paddedAudio ? L"video sample and audio padding" : L"video and audio sample") : L"video sample";
+		auto frameInfoStr = droppedVideoFrame
+			? (wroteAudioSample ? (paddedAudio ? L"audio padding (video frame dropped)" : L"audio sample (video frame dropped)") : L"nothing (video frame dropped)")
+			: (wroteAudioSample ? (paddedAudio ? L"video sample and audio padding" : L"video and audio sample") : L"video sample");
 		LOG_TRACE(L"Wrote %s with duration %.2f ms", frameInfoStr, HundredNanosToMillisDouble(model.Duration));
 	}
 	else if (recorderMode == RecorderModeInternal::Slideshow) {

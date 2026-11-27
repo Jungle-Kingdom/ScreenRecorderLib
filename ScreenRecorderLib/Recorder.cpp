@@ -644,6 +644,10 @@ Recorder^ Recorder::CreateRecorder(RecorderOptions^ options)
 	Recorder^ rec = gcnew Recorder(options);
 	return rec;
 }
+Int64 Recorder::DroppedFrameCount::get() {
+	return m_Rec ? m_Rec->GetDroppedFrameCount() : 0;
+}
+
 void Recorder::Record(System::Runtime::InteropServices::ComTypes::IStream^ stream) {
 	SetupCallbacks();
 	IStream* pNativeStream = (IStream*)Marshal::GetComInterfaceForObject(stream, System::Runtime::InteropServices::ComTypes::IStream::typeid).ToPointer();

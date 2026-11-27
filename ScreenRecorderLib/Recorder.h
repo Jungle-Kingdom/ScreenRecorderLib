@@ -108,6 +108,13 @@ namespace ScreenRecorderLib {
 			_currentFrameNumber = value;
 		}
 		}
+		/// <summary>
+		/// The number of video frames dropped in the current or last recording because the video encoder was full (MF_E_SAMPLEALLOCATOR_EMPTY).
+		/// The audio for a dropped frame is still written. 0 at the start of a recording. Rift Kingdom fork patch, see RK-PATCHES.md.
+		/// </summary>
+		property Int64 DroppedFrameCount {
+			Int64 get();
+		}
 		void Record(System::String^ path);
 		void Record(System::Runtime::InteropServices::ComTypes::IStream^ stream);
 		void Record(System::IO::Stream^ stream);

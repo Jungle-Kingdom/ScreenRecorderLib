@@ -291,6 +291,7 @@ HRESULT RecordingManager::BeginRecording(_In_opt_ std::wstring path, _In_opt_ IS
 		return S_FALSE;
 	}
 	m_IsRecording = true;
+	InterlockedExchange64(&m_DroppedFrameCount, 0);
 	m_TaskWrapperImpl->m_RecordTaskCts = cancellation_token_source();
 	m_TaskWrapperImpl->m_RecordTask = concurrency::create_task([this, stream]() {
 		LOG_INFO(L"Starting recording task");
@@ -341,6 +342,10 @@ HRESULT RecordingManager::BeginRecording(_In_opt_ std::wstring path, _In_opt_ IS
 					}
 				});
 		return S_OK;
+}
+
+INT64 RecordingManager::GetDroppedFrameCount() {
+	return InterlockedCompareExchange64(&m_DroppedFrameCount, 0, 0);
 }
 
 void RecordingManager::EndRecording() {
@@ -570,7 +575,9 @@ REC_RESULT RecordingManager::StartRecorderLoop(_In_ const std::vector<RECORDING_
 		model.Duration = duration100Nanos + diff;
 		model.StartPos = lastFrameStartPos100Nanos + totalDiff;
 		model.Audio = audioBytes;
-		RETURN_ON_BAD_HR(renderHr = m_EncoderResult = m_OutputManager->RenderFrame(model));
+		renderHr = m_EncoderResult = m_OutputManager->RenderFrame(model);
+		InterlockedExchange64(&m_DroppedFrameCount, m_OutputManager->GetDroppedFrameCount());
+		RETURN_ON_BAD_HR(renderHr);
 		frameNr++;
 		totalDiff += diff;
 		if (RecordingFrameNumberChangedCallback != nullptr && !m_IsDestructing) {

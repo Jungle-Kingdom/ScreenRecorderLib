@@ -40,6 +40,8 @@ public:
 	void ResumeRecording();
 
 	bool IsRecording() { return m_IsRecording; }
+	//RK patch (see RK-PATCHES.md): video frames dropped in the current or last recording because the encoder was full. 0 at the start of a recording. Safe to call from any thread.
+	INT64 GetDroppedFrameCount();
 
 	static bool SetExcludeFromCapture(HWND hwnd, bool isExcluded);
 
@@ -142,6 +144,8 @@ private:
 	std::wstring m_OutputFullPath = L"";
 	double m_MaxFrameLengthMillis = 500;
 	int m_RestartCaptureCount = 0;
+	//RK patch (see RK-PATCHES.md): mirror of OutputManager's drop counter, updated after every rendered frame. Accessed only with Interlocked functions.
+	volatile LONG64 m_DroppedFrameCount = 0;
 
 	std::vector<RECORDING_SOURCE *> m_RecordingSources;
 	std::vector<RECORDING_OVERLAY *> m_Overlays;
